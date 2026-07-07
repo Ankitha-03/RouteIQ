@@ -2,60 +2,97 @@
 
 Compare Bus, Auto/Cab, and Metro routes side by side with real-time fare, time, crowd level, and safety info. Built for Bengaluru.
 
+---
+
+## Features
+
+ Side-by-side comparison of Bus, Auto/Cab, and Metro
+ Real BMTC bus routes and stops (official GTFS data, June 2026)
+ Real Namma Metro station data with availability detection
+ Fare estimation using official BMTC and BMRCL slabs
+ Crowd level simulation based on time of day
+ Safety indicator (Safe / Moderate / Avoid) by mode and hour
+  Interchange detection when no direct bus exists
+  Live Bus Tracker with simulated BMTC positions
+  JWT-based authentication
+  "I'm in a hurry" mode — sorts by fastest option
+  Fully responsive dark UI
+
+---
+
 ## Tech Stack
 
-- **Frontend**: React 18 + Tailwind CSS + Vite
-- **Backend**: Node.js + Express
-- **Auth**: JWT (stored in localStorage)
-- **Maps**: Leaflet.js (OpenStreetMap dark tiles via CartoDB)
-- **Geocoding**: Nominatim (OpenStreetMap, free, no API key)
-- **Distance**: Haversine formula + mode multipliers
+| Layer | Technology |
+|---|---|
+| Frontend | React 18 + Tailwind CSS + Vite |
+| Backend | Node.js + Express |
+| Auth | JWT (stored in localStorage) |
+| Maps | Leaflet.js + CartoDB Dark tiles |
+| Routing | OpenRouteService API (road-following paths) |
+| Geocoding | Nominatim (OpenStreetMap, free) |
+| Bus Data | Official BMTC GTFS Feed (June 2026) |
+| Metro Data | Namma Metro station coordinates |
+| Distance | Haversine formula |
+
+---
 
 ## Quick Start
 
-### 1. Install dependencies
+### 1. Clone the repo
+```bash
+git clone https://github.com/Ankitha-03/RouteIQ.git
+cd RouteIQ
+```
 
+### 2. Install dependencies
 ```bash
 cd server && npm install
 cd ../client && npm install
 ```
 
-### 2. Start the server
+### 3. Set up environment variables
 
-```bash
-cd server
-npm run dev        # with nodemon
-# OR
-npm start          # production
+Create `server/.env`:
+```
+JWT_SECRET=your_jwt_secret_here
+ORS_API_KEY=your_openrouteservice_key_here
+PORT=5000
 ```
 
-Server runs at http://localhost:5000
+Create `client/.env`:
+```
+VITE_ORS_API_KEY=your_openrouteservice_key_here
+VITE_API_URL=http://localhost:5000
+```
 
-### 3. Start the client
+Get a free ORS key at: https://openrouteservice.org/dev/#/signup
 
+### 4. Start the backend
+```bash
+cd server
+npm start
+```
+Runs at http://localhost:5000
+
+### 5. Start the frontend
 ```bash
 cd client
 npm run dev
 ```
+Runs at http://localhost:5173
 
-Client runs at http://localhost:5173
-
-### 4. Open in browser
-
-Visit http://localhost:5173, register an account, and start comparing routes.
+---
 
 ## API Endpoints
 
 | Method | Endpoint | Auth | Description |
-|--------|----------|------|-------------|
+|---|---|---|---|
 | POST | `/api/auth/register` | No | Register new user |
-| POST | `/api/auth/login` | No | Login, get JWT |
+| POST | `/api/auth/login` | No | Login, returns JWT |
 | POST | `/api/transit/compare` | JWT | Compare transit options |
-| GET  | `/api/health` | No | Health check |
+| GET | `/api/health` | No | Health check |
 
-### POST /api/transit/compare
-
-**Request body:**
+### POST /api/transit/compare — Request body:
 ```json
 {
   "fromLat": 12.9716,
@@ -66,48 +103,52 @@ Visit http://localhost:5173, register an account, and start comparing routes.
 }
 ```
 
-## Calculation Logic
+---
+
+## How It Works
 
 ### Distance
-- Haversine straight-line distance between coordinates
-- Bus route: ×1.4, Auto route: ×1.2, Metro route: ×1.1
+Haversine formula gives straight-line distance, then multiplied by route factor:
+- Bus: ×1.4 (indirect roads)
+- Auto: ×1.2 (slightly indirect)
+- Metro: ×1.1 (mostly direct)
 
 ### Speed
-- Bus: 18 km/h avg (×0.7 during peak hours)
-- Auto: 25 km/h avg (×0.7 during peak hours)
+- Bus: 18 km/h average
+- Auto: 25 km/h average
 - Metro: 35 km/h fixed
-
-### Peak Hours
-- Morning: 08:00 – 10:00
-- Evening: 17:00 – 20:00
+- Peak hours (8–10am, 5–8pm): Bus and Auto speed reduced by 30%
 
 ### Fare
-- **Bus**: Slabs — ₹10 (0-3km), ₹15 (3-7km), ₹20 (7-12km), ₹30 (12-20km), ₹40 (20km+)
+- **Bus**: ₹10 (0–3km) · ₹15 (3–7km) · ₹20 (7–12km) · ₹30 (12–20km) · ₹40 (20km+)
 - **Auto**: ₹25 base + ₹12/km
-- **Metro**: Slabs matching Bengaluru BMRCL fares (₹10–₹70)
+- **Metro**: ₹10–₹70 based on BMRCL distance slabs
 
-### Safety Score
+### Safety
 - Metro: Always **Safe**
-- Bus/Auto: **Safe** (6am–8pm), **Moderate** (8pm–10pm), **Avoid** (10pm–6am)
+- Bus/Auto daytime (6am–8pm): **Safe**
+- Bus/Auto evening (8pm–10pm): **Moderate**
+- Bus/Auto night (10pm–6am): **Avoid**
+
+### Bus Route Matching
+Uses real BMTC GTFS stop sequences. Finds routes where both source and destination stops exist in the correct order. If no direct route exists, detects interchange point automatically.
+
+---
 
 ## Folder Structure
 
 ```
 routeiq/
-├── client/                  # React + Vite frontend
+├── client/                   # React + Vite frontend
 │   └── src/
-│       ├── pages/           # Login, Register, Home, Results
-│       ├── components/      # TransportCard, SafetyBadge, CrowdLevel, etc.
-│       ├── context/         # AuthContext (JWT state)
-│       └── utils/           # axios instance
-└── server/                  # Express backend
-    ├── data/                # busStops.json, metroStations.json
-    ├── routes/              # auth.js, transit.js
-    └── middleware/          # auth.js (JWT verify)
+│       ├── pages/            # Login, Register, Home, Results, BusTracker
+│       ├── components/       # TransportCard, SafetyBadge, CrowdLevel, MapView
+│       ├── context/          # AuthContext (JWT state)
+│       ├── data/             # bmtcRoutes.js (real GTFS data)
+│       └── utils/            # axios instance
+└── server/                   # Express backend
+    ├── data/                 # busStops.json, metroStations.json, bmtcRoutes.js
+    ├── routes/               # auth.js, transit.js
+    ├── middleware/           # auth.js (JWT verify)
+    └── utils/                # routeFinder.js (route matching logic)
 ```
-
-## Deployment
-
-- **Frontend**: Deploy `client/` to Vercel — set `VITE_API_URL` if backend URL differs
-- **Backend**: Deploy `server/` to Railway or Render — set `JWT_SECRET` env var
-- Update CORS origin in `server.js` to match your frontend URL
