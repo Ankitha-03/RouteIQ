@@ -6,7 +6,7 @@ import Navbar from '../components/Navbar';
 import {
   STOPS, ROUTES,
   getStopsForRoute, generateBusInstances, advanceBus,
-  interpolatePosition, etaToStopIdx,
+  etaToStopIdx,
   searchStops, searchRoutes, getRoutesForStop, stopIndexInRoute,
 } from '../data/bmtcRoutes';
 
@@ -53,121 +53,226 @@ function RouteTypeBadge({ type }) {
 
 const BUS_COLORS = ['#F97316','#3B82F6','#10B981','#F59E0B','#EC4899','#8B5CF6'];
 
-function busMarkerSVG(color) {
-  return `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg">
-    <rect width="26" height="26" rx="5" fill="${color}" stroke="white" stroke-width="1.8"/>
-    <rect x="4" y="7" width="18" height="11" rx="2" fill="white"/>
-    <rect x="6" y="9" width="5" height="4" rx="1" fill="${color}"/>
-    <rect x="15" y="9" width="5" height="4" rx="1" fill="${color}"/>
-    <circle cx="8" cy="19" r="1.8" fill="white"/>
-    <circle cx="18" cy="19" r="1.8" fill="white"/>
-  </svg>`;
+// Dot style for each stop on the Leaflet map
+function stopDotHtml(idx, currentIdx, totalStops) {
+  const isPassed  = idx < currentIdx;
+  const isCurrent = idx === currentIdx;
+  const isOrigin  = idx === 0;
+  const isFinal   = idx === totalStops - 1;
+  if (isCurrent)
+    return `<div style="width:12px;height:12px;border-radius:50%;background:white;border:2.5px solid #F97316;box-shadow:0 0 0 3px rgba(249,115,22,0.22);"></div>`;
+  if (isFinal)
+    return `<div style="width:10px;height:10px;border-radius:50%;background:#EF4444;border:2px solid white;box-shadow:0 1px 4px rgba(0,0,0,0.3);"></div>`;
+  if (isOrigin)
+    return `<div style="width:10px;height:10px;border-radius:50%;background:#10B981;border:2px solid white;box-shadow:0 1px 4px rgba(0,0,0,0.3);"></div>`;
+  if (isPassed)
+    return `<div style="width:7px;height:7px;border-radius:50%;background:#475569;"></div>`;
+  return `<div style="width:7px;height:7px;border-radius:50%;background:white;border:2px solid #94a3b8;"></div>`;
 }
 
-function stopPinSVG(color = '#F97316', large = false) {
-  const r = large ? 10 : 7;
-  return `<svg width="${r * 2 + 4}" height="${r * 2 + 4}" viewBox="0 0 ${r * 2 + 4} ${r * 2 + 4}" xmlns="http://www.w3.org/2000/svg">
-    <circle cx="${r + 2}" cy="${r + 2}" r="${r}" fill="${color}" stroke="white" stroke-width="2"/>
-    ${large ? `<circle cx="${r + 2}" cy="${r + 2}" r="${r - 4}" fill="white"/>` : ''}
-  </svg>`;
+// ── OSRM road-geometry loader ─────────────────────────────────────────────
+
+const OSRM_CHUNK   = 10;
+const OSRM_TIMEOUT = 5000;
+
+async function fetchRoadGeometry(stops, signal) {
+  const all = [];
+
+  for (let i = 0; i < stops.length; i += OSRM_CHUNK - 1) {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const chunk = stops.slice(i, i + OSRM_CHUNK);
+    if (chunk.length < 2) break;
+
+    const wpts = chunk.map(s => `${s.lng},${s.lat}`).join(';');
+    const url  = `https://router.project-osrm.org/route/v1/driving/${wpts}?overview=full&geometries=geojson`;
+
+    const inner = new AbortController();
+    const timer = setTimeout(() => inner.abort(), OSRM_TIMEOUT);
+    signal.addEventListener('abort', () => inner.abort(), { once: true });
+
+    try {
+      const res  = await fetch(url, { signal: inner.signal });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error(`OSRM ${res.status}`);
+      const data = await res.json();
+      const pts  = data.routes?.[0]?.geometry?.coordinates;
+      if (!pts?.length) throw new Error('no geometry');
+      all.push(...(all.length === 0 ? pts : pts.slice(1)));
+    } catch (e) {
+      clearTimeout(timer);
+      throw e;
+    }
+  }
+
+  return all;
 }
 
-function TrackerMap({ routes, busPositions, focusStop }) {
-  const containerRef = useRef(null);
-  const mapRef = useRef(null);
-  const markersRef = useRef([]);
+// ── Live route map — OSRM polyline + stop dots, no moving marker ──────────
 
-  // Build or rebuild map when the route list changes
+function TrackerMap({ route, bus, focusStop }) {
+  const containerRef   = useRef(null);
+  const mapRef         = useRef(null);
+  const leafletRef     = useRef(null);
+  const stopMarkersRef = useRef([]);
+  const greyLineRef    = useRef(null);
+  const orangeLineRef  = useRef(null);
+  const geomRef        = useRef(null);
+  const stopsRef       = useRef([]);
+
+  const [geomStatus, setGeomStatus] = useState('idle');
+
+  // ── Rebuild map when route or focusStop changes ──────────────────────────
   useEffect(() => {
-    if (!containerRef.current || routes.length === 0) return;
+    if (!containerRef.current || !route) return;
     if (mapRef.current) { mapRef.current.remove(); mapRef.current = null; }
+    stopMarkersRef.current = [];
+    greyLineRef.current    = null;
+    orangeLineRef.current  = null;
+    geomRef.current        = null;
+    setGeomStatus('idle');
 
-    import('leaflet').then(({ default: L }) => {
-      // Compute an initial centre
-      const allStops = routes.flatMap(r => getStopsForRoute(r));
+    let mounted = true;
+    const abort = new AbortController();
+
+    import('leaflet').then(async ({ default: L }) => {
+      if (!mounted) return;
+      leafletRef.current = L;
+
+      const stops = getStopsForRoute(route);
+      stopsRef.current = stops;
+      if (stops.length < 2) return;
+
+      const initIdx  = Math.min(bus?.currentStopIdx ?? 3, stops.length - 2);
+      const initStop = stops[initIdx];
       const focusObj = focusStop ? STOPS[focusStop.id] : null;
-      const centre = focusObj
-        ? [focusObj.lat, focusObj.lng]
-        : [allStops[Math.floor(allStops.length / 2)]?.lat ?? 12.97, allStops[Math.floor(allStops.length / 2)]?.lng ?? 77.59];
 
-      const map = L.map(containerRef.current, { zoomControl: false })
-        .setView(centre, focusStop ? 14 : 12);
+      const map = L.map(containerRef.current, { zoomControl: false, minZoom: 11, maxZoom: 18 })
+        .setView(focusObj ? [focusObj.lat, focusObj.lng] : [initStop.lat, initStop.lng], 14);
       mapRef.current = map;
 
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-        attribution: '© OpenStreetMap © CARTO', subdomains: 'abcd', maxZoom: 19
+      L.control.zoom({ position: 'topright' }).addTo(map);
+      L.control.scale({ position: 'bottomleft', imperial: false }).addTo(map);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        maxZoom: 18,
       }).addTo(map);
 
-      // Draw each route's polyline
-      routes.forEach((route, ri) => {
-        const stops = getStopsForRoute(route);
-        if (stops.length < 2) return;
-        const color = BUS_COLORS[ri % BUS_COLORS.length];
-        const coords = stops.map(s => [s.lat, s.lng]);
-        L.polyline(coords, { color, weight: 3, opacity: 0.75 }).addTo(map);
-
-        // Terminal stop markers
-        [stops[0], stops[stops.length - 1]].forEach((s, i) => {
-          L.circleMarker([s.lat, s.lng], {
-            radius: 5, color, fillColor: color, fillOpacity: 1, weight: 2
-          }).addTo(map).bindPopup(`<b>${s.name}</b><br/><span style="color:${color}">${route.number}</span>`);
-        });
+      // ── Stop dot markers ──
+      stopMarkersRef.current = stops.map((stop, idx) => {
+        const isBig = idx === initIdx || idx === 0 || idx === stops.length - 1;
+        const sz    = isBig ? 12 : 9;
+        return L.marker([stop.lat, stop.lng], {
+          icon: L.divIcon({
+            html: stopDotHtml(idx, initIdx, stops.length),
+            iconSize: [sz, sz], iconAnchor: [sz / 2, sz / 2], className: '',
+          }),
+          zIndexOffset: idx === initIdx ? 900 : 50,
+        }).addTo(map).bindTooltip(stop.name, { permanent: false, direction: 'top', offset: [0, -6] });
       });
 
-      // Highlighted searched stop
-      if (focusStop) {
-        const s = STOPS[focusStop.id];
-        if (s) {
-          L.marker([s.lat, s.lng], {
-            icon: L.divIcon({ html: stopPinSVG('#FACC15', true), iconSize: [24, 24], iconAnchor: [12, 12], className: '' })
-          }).addTo(map).bindPopup(`<b>${s.name}</b>`).openPopup();
-        }
+      // Focused stop — yellow highlight when searching by stop name
+      if (focusStop && focusObj) {
+        L.marker([focusObj.lat, focusObj.lng], {
+          icon: L.divIcon({
+            html: `<div style="width:16px;height:16px;border-radius:50%;background:#FACC15;border:3px solid white;box-shadow:0 2px 8px rgba(0,0,0,0.4)"></div>`,
+            iconSize: [16, 16], iconAnchor: [8, 8], className: '',
+          }),
+        }).addTo(map).bindPopup(`<b>${focusStop.name}</b>`).openPopup();
       }
 
-      markersRef.current = [];
+      // ── OSRM road geometry — grey (travelled) + orange (remaining) ──
+      setGeomStatus('loading');
+      try {
+        const coords = await fetchRoadGeometry(stops, abort.signal);
+        if (!mounted || !mapRef.current) return;
 
-      // Fit to all route coords
-      const allCoords = routes.flatMap(r => getStopsForRoute(r).map(s => [s.lat, s.lng]));
-      if (allCoords.length > 1) map.fitBounds(allCoords, { padding: [28, 28] });
+        const step = Math.max(1, Math.floor(coords.length / stops.length));
+        geomRef.current = { coords, step };
+
+        const initGeomIdx = Math.min(initIdx * step, coords.length - 1);
+        const toLL = ([lon, lat]) => [lat, lon];
+
+        greyLineRef.current = L.polyline(
+          coords.slice(0, initGeomIdx + 1).map(toLL),
+          { color: '#94A3B8', weight: 4, opacity: 0.4, dashArray: '6,4' }
+        ).addTo(map);
+        orangeLineRef.current = L.polyline(
+          coords.slice(initGeomIdx).map(toLL),
+          { color: '#F97316', weight: 5, opacity: 1, lineCap: 'round', lineJoin: 'round' }
+        ).addTo(map);
+
+        map.fitBounds(
+          greyLineRef.current.getBounds().extend(orangeLineRef.current.getBounds()),
+          { padding: [32, 32] }
+        );
+        setGeomStatus('ready');
+      } catch {
+        if (!mounted || abort.signal.aborted) return;
+        setGeomStatus('error');
+      }
     });
 
-    return () => { if (mapRef.current) { mapRef.current.remove(); mapRef.current = null; } };
-  }, [routes.map(r => r.id).join(','), focusStop?.id]);
+    return () => {
+      mounted = false;
+      abort.abort();
+      if (mapRef.current) { mapRef.current.remove(); mapRef.current = null; }
+    };
+  }, [route?.id, focusStop?.id]);
 
-  // Update bus markers whenever positions tick
+  // ── On 15 s tick: update stop dots and grey/orange split ─────────────────
   useEffect(() => {
-    if (!mapRef.current) return;
-    import('leaflet').then(({ default: L }) => {
-      markersRef.current.forEach(m => m.remove());
-      markersRef.current = [];
+    if (!bus || !route || !mapRef.current) return;
+    const L       = leafletRef.current;
+    const stops   = stopsRef.current;
+    const stopIdx = bus.currentStopIdx;
+    const geom    = geomRef.current;
 
-      routes.forEach((route, ri) => {
-        const color = BUS_COLORS[ri % BUS_COLORS.length];
-        const buses = busPositions[route.id] ?? [];
-        buses.forEach(bus => {
-          const pos = interpolatePosition(route, bus.currentStopIdx, bus.progress);
-          const stops = getStopsForRoute(route);
-          const nearStop = stops[bus.currentStopIdx];
-          const icon = L.divIcon({
-            html: `<div class="bus-marker-animated">${busMarkerSVG(color)}</div>`,
-            iconSize: [26, 26], iconAnchor: [13, 13], className: ''
-          });
-          const marker = L.marker([pos.lat, pos.lng], { icon })
-            .addTo(mapRef.current)
-            .bindPopup(
-              `<b>Bus ${route.number}</b><br/>Near: ${nearStop?.name ?? '—'}<br/>` +
-              `Occupancy: ${bus.occupancy}<br/>Direction: towards ${route.to}`
-            );
-          markersRef.current.push(marker);
-        });
+    if (L) {
+      stopMarkersRef.current.forEach((marker, idx) => {
+        if (!marker) return;
+        const isBig = idx === stopIdx || idx === 0 || idx === stops.length - 1;
+        const sz    = isBig ? 12 : 9;
+        marker.setIcon(L.divIcon({
+          html: stopDotHtml(idx, stopIdx, stops.length),
+          iconSize: [sz, sz], iconAnchor: [sz / 2, sz / 2], className: '',
+        }));
       });
-    });
-  }, [busPositions, routes.map(r => r.id).join(',')]);
+    }
+
+    if (geom) {
+      const geomIdx = Math.min(stopIdx * geom.step, geom.coords.length - 1);
+      const toLL = ([lon, lat]) => [lat, lon];
+      greyLineRef.current?.setLatLngs(geom.coords.slice(0, geomIdx + 1).map(toLL));
+      orangeLineRef.current?.setLatLngs(geom.coords.slice(geomIdx).map(toLL));
+    }
+  }, [bus?.currentStopIdx]);
+
+  if (!route) return (
+    <div className="rounded-2xl border border-slate-700 bg-slate-800/50 flex items-center justify-center" style={{ height: '300px' }}>
+      <p className="text-slate-500 text-sm">Select a route to see the live route map</p>
+    </div>
+  );
 
   return (
-    <div className="rounded-2xl overflow-hidden border border-slate-700" style={{ height: '300px' }}>
-      <div ref={containerRef} style={{ height: '300px', width: '100%', background: '#1e293b' }} />
-    </div>
+    <>
+      <style>{`
+        .leaflet-tooltip { background: #1e293b !important; border: 1px solid #334155 !important; color: #e2e8f0 !important; font-size: 11px; padding: 3px 8px; border-radius: 4px; white-space: nowrap; box-shadow: 0 2px 6px rgba(0,0,0,0.4); }
+        .leaflet-tooltip::before { border-top-color: #334155 !important; }
+      `}</style>
+      <div className="rounded-2xl overflow-hidden border border-slate-700 relative">
+        <div ref={containerRef} style={{ height: '300px', width: '100%', background: '#e8e8e8' }} />
+        {geomStatus === 'loading' && (
+          <div className="absolute bottom-0 inset-x-0 h-0.5 bg-orange-400 animate-pulse" />
+        )}
+        {geomStatus === 'error' && (
+          <div className="absolute top-2 inset-x-0 flex justify-center" style={{ zIndex: 1000 }}>
+            <span className="bg-slate-900/90 text-slate-400 text-xs px-3 py-1.5 rounded-full border border-slate-600">
+              Map route unavailable — showing stop positions only
+            </span>
+          </div>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -216,6 +321,88 @@ function RouteCard({ route, buses, isActive, onClick }) {
         Towards {route.to}
       </div>
     </button>
+  );
+}
+
+// ── Route grouping helpers ───────────────────────────────────────────────────
+
+function routeBase(number) {
+  return number.match(/^([A-Za-z]+|\d+)/)?.[1] ?? number;
+}
+
+function groupRoutes(routes) {
+  const order = [];
+  const map   = new Map();
+  routes.forEach(r => {
+    const base = routeBase(r.number);
+    if (!map.has(base)) { map.set(base, []); order.push(base); }
+    map.get(base).push(r);
+  });
+  return order.map(base => ({ base, routes: map.get(base) }));
+}
+
+// ── Partial-match suggestions for unknown queries ────────────────────────────
+
+function suggestFromQuery(query) {
+  const q = query.toLowerCase().trim();
+  if (!q) return [];
+  const words = q.split(/\s+/);
+  const seen  = new Set();
+  const out   = [];
+  Object.entries(STOPS).forEach(([id, stop]) => {
+    const nameLow = stop.name.toLowerCase();
+    if (words.some(w => nameLow.includes(w))) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        const routes = getRoutesForStop(id);
+        out.push({ id, name: stop.name, routes: routes.map(r => r.number) });
+      }
+    }
+  });
+  return out.slice(0, 5);
+}
+
+function NoResults({ query }) {
+  const suggestions = suggestFromQuery(query);
+  return (
+    <div className="bg-slate-800 rounded-2xl border border-slate-700 p-5">
+      <div className="flex items-center gap-2.5 mb-4">
+        <Search className="w-5 h-5 text-slate-600 shrink-0" />
+        <div>
+          <p className="text-slate-300 text-sm font-medium">No results for &quot;{query}&quot;</p>
+          <p className="text-slate-500 text-xs mt-0.5">Closest matches from our dataset</p>
+        </div>
+      </div>
+
+      {suggestions.length > 0 && (
+        <div className="space-y-0 mb-4 rounded-xl border border-slate-700 overflow-hidden">
+          {suggestions.map(s => (
+            <div key={s.id} className="flex items-start gap-2.5 px-3 py-2.5 border-b border-slate-700/60 last:border-0 bg-slate-800/50">
+              <MapPin className="w-3.5 h-3.5 text-slate-500 mt-0.5 shrink-0" />
+              <div className="flex-1 min-w-0">
+                <span className="text-slate-200 text-xs font-medium">{s.name}</span>
+                {s.routes.length > 0 && (
+                  <div className="flex flex-wrap gap-1 mt-1">
+                    {s.routes.map(n => (
+                      <span key={n} className="text-[10px] bg-orange-500/15 text-orange-400 border border-orange-500/20 px-1.5 py-0.5 rounded font-semibold">{n}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="bg-slate-700/40 rounded-xl p-3">
+        <p className="text-slate-500 text-[11px] font-semibold uppercase tracking-wide mb-1">Search tips</p>
+        <p className="text-slate-500 text-xs leading-relaxed">
+          Route numbers: <span className="text-slate-400">305 · KBS-1I · 335-E · 331</span>
+          <br />
+          Stop names: <span className="text-slate-400">Hope Farm · ITPL · MG Road · Marathahalli</span>
+        </p>
+      </div>
+    </div>
   );
 }
 
@@ -302,27 +489,141 @@ function BusesAtStop({ stop, busPositions }) {
   );
 }
 
-// ── Stop list sidebar (for selected route) ───────────────────────────────────
+// ── Timestamp helper ─────────────────────────────────────────────────────────
 
-function RouteStopList({ route }) {
-  const stops = getStopsForRoute(route);
+function formatTime(date) {
+  let h = date.getHours();
+  const m = date.getMinutes();
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  return `${h}:${m.toString().padStart(2, '0')} ${ampm}`;
+}
+
+// ── Stop timeline — Citymapper journey-view style with timestamps ─────────────
+
+function RouteStopList({ route, bus }) {
+  const stops      = getStopsForRoute(route);
+  const currentIdx = bus?.currentStopIdx ?? 0;
+  const currentRef = useRef(null);
+
+  // Scroll current stop into view whenever it changes
+  useEffect(() => {
+    currentRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [currentIdx]);
+
+  // 2 min per stop average: start time = now minus (currentIdx × 2 min)
+  const AVG_MIN  = 2;
+  const startMs  = Date.now() - currentIdx * AVG_MIN * 60000;
+  const stopTime = idx => formatTime(new Date(startMs + idx * AVG_MIN * 60000));
+
+  const minsRemaining = Math.max(1, (stops.length - 1 - currentIdx) * AVG_MIN);
+  const nextStop = stops[currentIdx + 1];
+
   return (
     <div className="bg-slate-800 rounded-2xl border border-slate-700 overflow-hidden">
-      <div className="px-4 py-2.5 border-b border-slate-700">
-        <span className="text-white font-semibold text-sm">Stops ({stops.length})</span>
+
+      {/* ── Info bar ── */}
+      <div className="px-4 py-3 border-b border-slate-700">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="inline-flex items-center gap-1.5 bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            LIVE
+          </span>
+          <span className="text-orange-400 font-bold text-sm shrink-0">{route.number}</span>
+          <span className="text-slate-600 text-xs">·</span>
+          <span className="text-slate-400 text-xs truncate">{route.from} → {route.to}</span>
+        </div>
+        <div className="text-slate-500 text-xs mt-1.5 leading-snug">
+          Stop {currentIdx + 1} of {stops.length}
+          {nextStop && (
+            <> · Next: <span className="text-slate-300">{nextStop.name}</span> in ~2 min</>
+          )}
+          {' · '}
+          <span className="text-slate-300 font-medium">{minsRemaining} min remaining</span>
+        </div>
       </div>
-      <div className="max-h-52 overflow-y-auto">
+
+      {/* ── Timeline ── */}
+      <div className="max-h-80 overflow-y-auto">
         {stops.map((stop, idx) => {
-          const isTerminal = idx === 0 || idx === stops.length - 1;
+          const isPassed  = idx < currentIdx;
+          const isCurrent = idx === currentIdx;
+          const isOrigin  = idx === 0;
+          const isFinal   = idx === stops.length - 1;
+          const isLast    = idx === stops.length - 1;
+
           return (
-            <div key={stop.id} className="flex items-center gap-3 px-4 py-2.5 border-b border-slate-700/40 last:border-0">
-              <div className={`w-2 h-2 rounded-full shrink-0 ${isTerminal ? 'bg-orange-400' : 'bg-slate-600'}`} />
-              <span className="text-slate-300 text-sm flex-1">{stop.name}</span>
-              {isTerminal && (
-                <span className="text-[10px] text-orange-400 font-medium ml-auto">
-                  {idx === 0 ? 'Origin' : 'Terminal'}
+            <div
+              key={stop.id}
+              ref={isCurrent ? currentRef : null}
+              className={`flex items-stretch ${
+                isCurrent
+                  ? 'bg-orange-500/[0.08] border-l-2 border-orange-500'
+                  : 'border-l-2 border-transparent'
+              }`}
+            >
+              {/* Spine */}
+              <div className="flex flex-col items-center w-10 shrink-0">
+                <div className="flex items-center justify-center w-10 pt-2.5">
+                  {isPassed ? (
+                    <svg width="14" height="14" viewBox="0 0 14 14" className="shrink-0">
+                      <circle cx="7" cy="7" r="6" fill="#1e293b" stroke="#374151" strokeWidth="1.5" />
+                      <path d="M4.5 7l2 2 3-3.5" stroke="#6B7280" strokeWidth="1.5" fill="none"
+                        strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  ) : isCurrent ? (
+                    <div className="w-3 h-3 rounded-full bg-orange-500 ring-4 ring-orange-500/20 shrink-0" />
+                  ) : isOrigin ? (
+                    <div className="w-3 h-3 rounded-full bg-orange-400 shrink-0" />
+                  ) : isFinal ? (
+                    <div className="w-3 h-3 rounded-full bg-red-500 shrink-0" />
+                  ) : (
+                    <div className="w-2.5 h-2.5 rounded-full border-2 border-slate-500 bg-slate-900 shrink-0" />
+                  )}
+                </div>
+                {!isLast && (
+                  <div className={`w-0.5 flex-1 min-h-[14px] mt-0.5 ${
+                    isPassed  ? 'bg-slate-600' :
+                    isCurrent ? 'bg-gradient-to-b from-orange-500 to-slate-700' :
+                    'bg-slate-700'
+                  }`} />
+                )}
+              </div>
+
+              {/* Row content */}
+              <div className={`flex-1 flex items-center justify-between py-2.5 pr-4 min-w-0 ${
+                !isLast ? 'border-b border-slate-700/30' : ''
+              }`}>
+                <div className="flex items-center gap-2 min-w-0 flex-1 mr-2">
+                  <span className={`text-xs leading-snug truncate ${
+                    isCurrent ? 'text-white font-semibold' :
+                    isPassed  ? 'text-slate-600' :
+                    isFinal   ? 'text-red-400 font-medium' :
+                    isOrigin  ? 'text-orange-300 font-medium' :
+                    'text-slate-300'
+                  }`}>
+                    {stop.name}
+                  </span>
+                  {isCurrent && (
+                    <span className="shrink-0 text-[9px] font-bold bg-orange-500 text-white px-1.5 py-0.5 rounded leading-none">
+                      NOW
+                    </span>
+                  )}
+                  {isOrigin && !isCurrent && (
+                    <span className="shrink-0 text-[9px] text-slate-600 font-medium">Origin</span>
+                  )}
+                  {isFinal && !isCurrent && (
+                    <span className="shrink-0 text-[9px] text-slate-500 font-medium">Final</span>
+                  )}
+                </div>
+                <span className={`text-[11px] font-mono shrink-0 tabular-nums ${
+                  isPassed  ? 'text-slate-600' :
+                  isCurrent ? 'text-orange-400 font-semibold' :
+                  'text-slate-500'
+                }`}>
+                  {stopTime(idx)}
                 </span>
-              )}
+              </div>
             </div>
           );
         })}
@@ -337,18 +638,15 @@ export default function BusTracker() {
   const navigate = useNavigate();
   const [query, setQuery] = useState('');
   const [busPositions, setBusPositions] = useState({});
-  // What the right-hand panel / map is focused on
   const [activeRoute, setActiveRoute] = useState(null);
-  const [activeStop, setActiveStop]   = useState(null); // { id, name, lat, lng }
+  const [activeStop, setActiveStop]   = useState(null);
 
-  // Initialise bus instances
   useEffect(() => {
     const initial = {};
     ROUTES.forEach(r => { initial[r.id] = generateBusInstances(r); });
     setBusPositions(initial);
   }, []);
 
-  // Advance all buses every 15 s (wrap to start at terminal)
   useEffect(() => {
     const tick = setInterval(() => {
       setBusPositions(prev => {
@@ -367,23 +665,28 @@ export default function BusTracker() {
   const routeMatches = searchRoutes(trimmed);
   const stopMatches  = trimmed ? searchStops(trimmed) : [];
 
-  // If the query clearly matches a route number (not just a substring of a stop name), favour routes
-  const queryLooksLikeRoute = trimmed && ROUTES.some(r => r.number.toLowerCase() === trimmed.toLowerCase());
+  const queryLooksLikeRoute = trimmed && (() => {
+    const qLow  = trimmed.toLowerCase();
+    const qNorm = qLow.replace(/[-\s]/g, '');
+    return routeMatches.some(r => {
+      const numNorm = r.number.toLowerCase().replace(/[-\s]/g, '');
+      return r.number.toLowerCase() === qLow || numNorm === qNorm || numNorm.startsWith(qNorm);
+    });
+  })();
 
-  // Sections to show
   const showRoutes = routeMatches.length > 0;
   const showStops  = stopMatches.length > 0;
   const showBoth   = showRoutes && showStops && !queryLooksLikeRoute;
 
-  // Determine what the right panel shows
-  const panelRoutes = activeStop
-    ? getRoutesForStop(activeStop.id)
+  const panelRoute = activeStop
+    ? (getRoutesForStop(activeStop.id)[0] ?? null)
     : activeRoute
-    ? [activeRoute]
-    : (routeMatches.length > 0 ? [routeMatches[0]] : ROUTES.slice(0, 3));
+    ? activeRoute
+    : (routeMatches[0] ?? null);
+  const panelBus = panelRoute ? (busPositions[panelRoute.id] ?? [])[0] ?? null : null;
 
-  const handleRouteClick = r => { setActiveRoute(r); setActiveStop(null); };
-  const handleStopClick  = s => { setActiveStop(s);  setActiveRoute(null); };
+  const handleRouteClick  = r => { setActiveRoute(r); setActiveStop(null); };
+  const handleStopClick   = s => { setActiveStop(s);  setActiveRoute(null); };
   const handleQueryChange = v => { setQuery(v); setActiveRoute(null); setActiveStop(null); };
 
   return (
@@ -407,7 +710,7 @@ export default function BusTracker() {
             type="text"
             value={query}
             onChange={e => handleQueryChange(e.target.value)}
-            placeholder='Search bus number (305-C, KBS-1K) or stop name (Hope Farm, Marathahalli…)'
+            placeholder='Search bus number (305, KBS-1I, 335-E) or stop name (Hope Farm, ITPL…)'
             className="w-full bg-slate-800 border border-slate-700 rounded-xl pl-10 pr-4 py-3 text-white placeholder-slate-500 text-sm focus:outline-none focus:border-orange-500/60 focus:ring-1 focus:ring-orange-500/30"
           />
           {query && (
@@ -440,7 +743,7 @@ export default function BusTracker() {
               </div>
             )}
 
-            {/* Route matches */}
+            {/* Route matches — grouped by series */}
             {showRoutes && (
               <div className="space-y-3">
                 {showBoth && (
@@ -449,26 +752,30 @@ export default function BusTracker() {
                     <span className="text-slate-400 text-xs font-semibold uppercase tracking-wide">Routes matching "{trimmed}"</span>
                   </div>
                 )}
-                {routeMatches.map(route => (
-                  <RouteCard
-                    key={route.id}
-                    route={route}
-                    buses={busPositions[route.id] ?? []}
-                    isActive={activeRoute?.id === route.id && !activeStop}
-                    onClick={() => handleRouteClick(route)}
-                  />
+                {groupRoutes(routeMatches).map(({ base, routes: group }) => (
+                  <div key={base} className="space-y-2">
+                    {group.length > 1 && (
+                      <div className="flex items-center gap-2 px-1">
+                        <span className="text-orange-400 font-bold text-xs">{base} series</span>
+                        <span className="text-slate-500 text-xs">({group.length} routes)</span>
+                      </div>
+                    )}
+                    {group.map(route => (
+                      <RouteCard
+                        key={route.id}
+                        route={route}
+                        buses={busPositions[route.id] ?? []}
+                        isActive={activeRoute?.id === route.id && !activeStop}
+                        onClick={() => handleRouteClick(route)}
+                      />
+                    ))}
+                  </div>
                 ))}
               </div>
             )}
 
-            {/* Nothing found */}
-            {trimmed && !showRoutes && !showStops && (
-              <div className="bg-slate-800 rounded-2xl border border-slate-700 p-8 text-center">
-                <Search className="w-8 h-8 text-slate-600 mx-auto mb-3" />
-                <p className="text-slate-400">No routes or stops match &quot;{trimmed}&quot;</p>
-                <p className="text-slate-600 text-sm mt-1">Try: 305-S · KBS-1K · Hope Farm · Marathahalli · Kadugodi</p>
-              </div>
-            )}
+            {/* Nothing found — smart suggestions */}
+            {trimmed && !showRoutes && !showStops && <NoResults query={trimmed} />}
 
             {/* Default prompt (empty query) */}
             {!trimmed && (
@@ -476,7 +783,7 @@ export default function BusTracker() {
                 <Search className="w-7 h-7 text-slate-600 mx-auto mb-2" />
                 <p className="text-slate-400 text-sm">Type a bus number or stop name to get started</p>
                 <div className="flex flex-wrap justify-center gap-2 mt-3">
-                  {['305-C','305-S','KBS-1K','331','Hope Farm','Marathahalli'].map(s => (
+                  {['305','KBS-1I','335-E','319','Hope Farm','ITPL'].map(s => (
                     <button key={s} onClick={() => handleQueryChange(s)}
                       className="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-2.5 py-1 rounded-full border border-slate-600">
                       {s}
@@ -489,34 +796,19 @@ export default function BusTracker() {
 
           {/* ── RIGHT: map + detail panel ── */}
           <div className="space-y-3">
-            {/* Map */}
             <TrackerMap
-              routes={panelRoutes}
-              busPositions={busPositions}
+              route={panelRoute}
+              bus={panelBus}
               focusStop={activeStop}
             />
 
-            {/* Detail below map */}
             {activeStop ? (
               <BusesAtStop stop={activeStop} busPositions={busPositions} />
             ) : activeRoute ? (
-              <>
-                <div className="bg-slate-800 rounded-2xl border border-slate-700 px-4 py-3 flex items-center gap-3">
-                  <div className="bg-orange-500 text-white text-sm font-bold px-2.5 py-1 rounded-lg shrink-0">
-                    {activeRoute.number}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-white font-semibold text-sm truncate">{activeRoute.name}</div>
-                    <div className="text-slate-500 text-xs">
-                      {(busPositions[activeRoute.id] ?? []).length} buses on route
-                    </div>
-                  </div>
-                </div>
-                <RouteStopList route={activeRoute} />
-              </>
+              <RouteStopList route={activeRoute} bus={panelBus} />
             ) : (
               <div className="bg-slate-800/50 rounded-2xl border border-slate-700/50 px-4 py-5 text-center">
-                <p className="text-slate-500 text-sm">Select a route or stop to see details</p>
+                <p className="text-slate-500 text-sm">Select a route or stop to see the timeline</p>
               </div>
             )}
           </div>

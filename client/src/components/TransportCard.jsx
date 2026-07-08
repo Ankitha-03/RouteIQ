@@ -114,7 +114,9 @@ export default function TransportCard({ type, data, highlighted, rank }) {
             </div>
             {type === 'bus' && data.boardAt && (
               <div className="text-xs text-slate-500 max-w-[200px] truncate">
-                Board at {data.boardAt}
+                {data.directRoutes?.length > 1
+                  ? `${data.directRoutes.length} buses · Board at ${data.boardAt}`
+                  : `Board at ${data.boardAt}`}
               </div>
             )}
             {type === 'metro' && data.nearestStation && (
@@ -174,27 +176,35 @@ export default function TransportCard({ type, data, highlighted, rank }) {
           )}
           {data.interchange?.required ? (
             <div className="w-full flex flex-col gap-1.5 pt-1 border-t border-slate-700/60 mt-0.5">
-              <div className="text-xs text-slate-300 flex items-center gap-1.5 flex-wrap">
-                <span className="bg-slate-700 text-slate-300 px-1.5 py-0.5 rounded font-medium shrink-0">
+              <div className="flex items-center gap-1.5 flex-wrap text-xs text-slate-300">
+                <span className="bg-slate-700 px-1.5 py-0.5 rounded font-medium shrink-0">
                   {data.interchange.leg1Routes[0] ?? '—'}
                 </span>
-                <span>{data.interchange.leg1Board ?? data.nearestStop}</span>
-                <span className="text-slate-600">→</span>
-                <span>{data.interchange.changeAt}</span>
+                <span>
+                  Board at <span className="font-medium">{data.interchange.leg1Board ?? data.boardAt}</span>
+                  {data.walkingDistanceKm > 0.05 && (
+                    <span className="text-slate-500"> · ~{Math.round(data.walkingDistanceKm * 12)}m walk</span>
+                  )}
+                </span>
                 <span className="text-slate-500">(~{data.interchange.leg1TimeMin} min)</span>
               </div>
-              <div className="flex items-center gap-1.5 text-xs text-slate-500">
+              <div className="flex items-center gap-1 text-xs text-slate-500 pl-1">
                 <Clock className="w-3 h-3 shrink-0" />
-                Change at <span className="text-slate-400 font-medium ml-0.5">{data.interchange.changeAt}</span>
-                <span>(~{data.interchange.waitMin} min wait)</span>
+                <span>
+                  Change at <span className="text-slate-400 font-medium">{data.interchange.changeAt}</span>
+                  <span className="ml-1">· ~{data.interchange.waitMin} min wait</span>
+                </span>
               </div>
-              <div className="text-xs text-slate-300 flex items-center gap-1.5 flex-wrap">
-                <span className="bg-slate-700 text-slate-300 px-1.5 py-0.5 rounded font-medium shrink-0">
+              <div className="flex items-center gap-1.5 flex-wrap text-xs text-slate-300">
+                <span className="bg-slate-700 px-1.5 py-0.5 rounded font-medium shrink-0">
                   {data.interchange.leg2Routes[0] ?? '—'}
                 </span>
-                <span>{data.interchange.changeAt}</span>
-                <span className="text-slate-600">→</span>
-                <span>{data.interchange.leg2Alight ?? 'Destination'}</span>
+                <span>
+                  Alight at <span className="font-medium">{data.interchange.leg2Alight ?? 'Destination'}</span>
+                  {data.interchange.leg2WalkKm > 0.05 && (
+                    <span className="text-slate-500"> · ~{Math.round(data.interchange.leg2WalkKm * 12)}m walk</span>
+                  )}
+                </span>
                 <span className="text-slate-500">(~{data.interchange.leg2TimeMin} min)</span>
               </div>
               {data.interchange.fareBreakdown && (
@@ -204,22 +214,35 @@ export default function TransportCard({ type, data, highlighted, rank }) {
               )}
             </div>
           ) : data.directRoutes?.length > 0 ? (
-            <div className="w-full flex flex-col gap-1">
-              <div className="text-xs text-slate-400">
-                <span className="text-slate-500">Route:</span>{' '}
-                {data.directRoutes.map(r => (
-                  <span key={r} className="inline-block bg-slate-700 text-slate-300 px-1.5 py-0.5 rounded mr-1">{r}</span>
+            <div className="w-full flex flex-col gap-1 pt-1 border-t border-slate-700/60 mt-0.5">
+              <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                {data.directRoutes.slice(0, 3).map(r => (
+                  <span key={r} className="bg-slate-700 text-slate-300 px-1.5 py-0.5 rounded font-medium">{r}</span>
                 ))}
+                {data.directRoutes.length > 3 && (
+                  <span className="text-slate-500 font-medium">+{data.directRoutes.length - 3} more</span>
+                )}
+                <span className="text-slate-400">
+                  Board at <span className="text-slate-300">{data.boardAt}</span>
+                  {data.walkingDistanceKm > 0.05 && (
+                    <span className="text-slate-500"> · ~{Math.round(data.walkingDistanceKm * 12)}m walk</span>
+                  )}
+                </span>
               </div>
               {data.alightAt && (
                 <div className="text-xs text-slate-400">
-                  <span className="text-slate-500">Alight at:</span> {data.alightAt}
+                  Alight at <span className="text-slate-300">{data.alightAt}</span>
+                  {data.walkFromStopKm > 0.05 && (
+                    <span className="text-slate-500"> · ~{Math.round(data.walkFromStopKm * 12)}m walk</span>
+                  )}
                 </div>
               )}
               {data.frequencyMin && (
                 <div className="text-xs text-slate-400">
-                  <span className="text-slate-500">Every</span>{' '}
-                  <span className="text-emerald-400 font-medium">~{data.frequencyMin} min</span>
+                  {data.directRoutes.length > 1
+                    ? <><span className="text-slate-500">Any of {data.directRoutes.length} buses</span>{' · '}<span className="text-emerald-400 font-medium">Every ~{data.frequencyMin} min</span></>
+                    : <><span className="text-slate-500">Every</span>{' '}<span className="text-emerald-400 font-medium">~{data.frequencyMin} min</span></>
+                  }
                 </div>
               )}
             </div>

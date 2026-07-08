@@ -1,154 +1,166 @@
 # RouteIQ — Smart Multi-Modal Transit Comparison
 
-Compare Bus, Auto/Cab, and Metro routes side by side with real-time fare, time, crowd level, and safety info. Built for Bengaluru.
+A real-time transit comparison web app for Bangalore commuters. Enter any two locations and instantly compare **Bus**, **Auto/Cab**, and **Metro** — with fares, travel times, safety ratings, and live crowd levels — powered by real BMTC GTFS route data.
 
 ---
 
-## Features
+## ✨ Features
 
- Side-by-side comparison of Bus, Auto/Cab, and Metro
- Real BMTC bus routes and stops (official GTFS data, June 2026)
- Real Namma Metro station data with availability detection
- Fare estimation using official BMTC and BMRCL slabs
- Crowd level simulation based on time of day
- Safety indicator (Safe / Moderate / Avoid) by mode and hour
-  Interchange detection when no direct bus exists
-  Live Bus Tracker with simulated BMTC positions
-  JWT-based authentication
-  "I'm in a hurry" mode — sorts by fastest option
-  Fully responsive dark UI
+- ✅ **Multi-modal comparison** — Bus, Auto/Cab, and Metro side-by-side
+- ✅ **Real BMTC GTFS routing** — Direction-aware stop matching; interchange detection at common stops
+- ✅ **Live Bus Tracker** — Animated buses on a Leaflet map with occupancy and ETA per stop
+- ✅ **Smart recommendation** — "I'm in a hurry" mode re-ranks options by speed
+- ✅ **Safety ratings** — Time-of-day aware (Safe / Moderate / Avoid) per transport mode
+- ✅ **Peak-hour detection** — Surge pricing for autos, crowd level for bus/metro
+- ✅ **Interchange routing** — Single-transfer journeys when no direct bus exists (e.g. Mallasandra → Hope Farm → Kadugodi)
+- ✅ **Real BMTC fare slabs** — 10-step slab matching 2024 BMTC ordinary bus fares (₹10–₹70+)
+- ✅ **Namma Metro** — Operational Purple/Green/Yellow/Pink line stations with walk-distance check
+- ✅ **Interactive map** — Route polyline, animated source marker, CartoDB Dark Matter tiles
+- ✅ **JWT authentication** — Register / login with bcrypt-hashed passwords
 
 ---
 
-## Tech Stack
+## 🛠 Tech Stack
 
 | Layer | Technology |
-|---|---|
-| Frontend | React 18 + Tailwind CSS + Vite |
-| Backend | Node.js + Express |
-| Auth | JWT (stored in localStorage) |
-| Maps | Leaflet.js + CartoDB Dark tiles |
-| Routing | OpenRouteService API (road-following paths) |
-| Geocoding | Nominatim (OpenStreetMap, free) |
-| Bus Data | Official BMTC GTFS Feed (June 2026) |
-| Metro Data | Namma Metro station coordinates |
-| Distance | Haversine formula |
+|-------|------------|
+| Frontend | React 18, Vite, Tailwind CSS, React Router v6 |
+| Map | Leaflet.js, CartoDB Dark Matter tiles |
+| Routing data | BMTC GTFS (June 2026 verified), custom routeFinder engine |
+| Backend | Node.js, Express.js |
+| Auth | JSON Web Tokens (JWT), bcryptjs |
+| Geocoding | OpenRouteService (ORS) |
 
 ---
 
-## Quick Start
+## 🚀 Getting Started
 
-### 1. Clone the repo
+### Prerequisites
+
+- Node.js ≥ 18
+- npm ≥ 9
+
+### 1. Clone the repository
+
 ```bash
-git clone https://github.com/Ankitha-03/RouteIQ.git
-cd RouteIQ
+git clone https://github.com/YOUR_USERNAME/routeiq.git
+cd routeiq
 ```
 
 ### 2. Install dependencies
+
 ```bash
+# Server
 cd server && npm install
+
+# Client
 cd ../client && npm install
 ```
 
-### 3. Set up environment variables
+### 3. Configure environment variables
 
 Create `server/.env`:
-```
-JWT_SECRET=your_jwt_secret_here
-ORS_API_KEY=your_openrouteservice_key_here
+
+```env
 PORT=5000
+JWT_SECRET=your_jwt_secret_here
+NODE_ENV=development
+ORS_API_KEY=your_openrouteservice_api_key
 ```
 
-Create `client/.env`:
-```
-VITE_ORS_API_KEY=your_openrouteservice_key_here
-VITE_API_URL=http://localhost:5000
-```
+Get a free ORS API key at [openrouteservice.org](https://openrouteservice.org/dev/#/signup).
 
-Get a free ORS key at: https://openrouteservice.org/dev/#/signup
+### 4. Run the app
 
-### 4. Start the backend
+Open two terminals:
+
 ```bash
-cd server
-npm start
-```
-Runs at http://localhost:5000
+# Terminal 1 — API server (port 5000)
+cd server && npm run dev
 
-### 5. Start the frontend
-```bash
-cd client
-npm run dev
+# Terminal 2 — Vite dev server (port 5173)
+cd client && npm run dev
 ```
-Runs at http://localhost:5173
+
+Open [http://localhost:5173](http://localhost:5173) in your browser.
 
 ---
 
-## API Endpoints
+## 📁 Project Structure
+
+```
+routeiq/
+├── client/                     # React + Vite frontend
+│   ├── src/
+│   │   ├── components/         # TransportCard, MapView, Navbar, SafetyBadge …
+│   │   ├── context/            # AuthContext (JWT token management)
+│   │   ├── data/
+│   │   │   └── bmtcRoutes.js   # BMTC route data + Bus Tracker helpers
+│   │   ├── pages/              # Home, Results, BusTracker, Login, Register
+│   │   └── utils/
+│   │       └── api.js          # Axios instance pointing to Express backend
+│   └── vite.config.js
+│
+├── server/                     # Express.js backend
+│   ├── data/
+│   │   ├── bmtcRoutes.js       # BMTC GTFS data — single source of truth
+│   │   └── metroStations.json  # 52 Namma Metro stations (all 4 lines)
+│   ├── middleware/
+│   │   └── auth.js             # JWT verification middleware
+│   ├── routes/
+│   │   ├── auth.js             # POST /api/auth/register, /api/auth/login
+│   │   └── transit.js          # POST /api/transit/compare
+│   ├── utils/
+│   │   └── routeFinder.js      # GTFS direction-aware route matching engine
+│   └── server.js
+│
+└── README.md
+```
+
+---
+
+## 🗺 BMTC Routes Covered
+
+| Route | Corridor | Stops |
+|-------|----------|-------|
+| **305-C** | Bisanahalli ⇔ Tin Factory (via ITPL) | 24 |
+| **305-S** | Mallasandra → Kempegowda Bus Station | 26 |
+| **KBS-1K** | Kempegowda Bus Station → Kadugodi | 39 |
+| **331** | Shivajinagara Bus Station → Kadugodi | 36 |
+
+---
+
+## 🔌 API Endpoints
 
 | Method | Endpoint | Auth | Description |
-|---|---|---|---|
+|--------|----------|------|-------------|
 | POST | `/api/auth/register` | No | Register new user |
 | POST | `/api/auth/login` | No | Login, returns JWT |
 | POST | `/api/transit/compare` | JWT | Compare transit options |
-| GET | `/api/health` | No | Health check |
+| GET  | `/api/health` | No | Health check |
 
-### POST /api/transit/compare — Request body:
+**POST `/api/transit/compare` — Request body:**
+
 ```json
 {
-  "fromLat": 12.9716,
-  "fromLng": 77.5946,
-  "toLat": 12.9352,
-  "toLng": 77.6245,
-  "time": "2024-01-15T09:00:00.000Z"
+  "fromLat": 13.0081,
+  "fromLng": 77.7841,
+  "toLat":   12.9956,
+  "toLng":   77.7586,
+  "time":    "2025-01-15T09:00:00.000Z"
 }
 ```
 
 ---
 
-## How It Works
+## 🚢 Deployment
 
-### Distance
-Haversine formula gives straight-line distance, then multiplied by route factor:
-- Bus: ×1.4 (indirect roads)
-- Auto: ×1.2 (slightly indirect)
-- Metro: ×1.1 (mostly direct)
-
-### Speed
-- Bus: 18 km/h average
-- Auto: 25 km/h average
-- Metro: 35 km/h fixed
-- Peak hours (8–10am, 5–8pm): Bus and Auto speed reduced by 30%
-
-### Fare
-- **Bus**: ₹10 (0–3km) · ₹15 (3–7km) · ₹20 (7–12km) · ₹30 (12–20km) · ₹40 (20km+)
-- **Auto**: ₹25 base + ₹12/km
-- **Metro**: ₹10–₹70 based on BMRCL distance slabs
-
-### Safety
-- Metro: Always **Safe**
-- Bus/Auto daytime (6am–8pm): **Safe**
-- Bus/Auto evening (8pm–10pm): **Moderate**
-- Bus/Auto night (10pm–6am): **Avoid**
-
-### Bus Route Matching
-Uses real BMTC GTFS stop sequences. Finds routes where both source and destination stops exist in the correct order. If no direct route exists, detects interchange point automatically.
+- **Frontend**: Deploy `client/` to Vercel — set `VITE_API_URL` env var if the backend URL differs from localhost
+- **Backend**: Deploy `server/` to Railway or Render — set `PORT`, `JWT_SECRET`, and `ORS_API_KEY` as env vars
+- Update the CORS origin in `server/server.js` to match your frontend URL
 
 ---
 
-## Folder Structure
+## 📄 License
 
-```
-routeiq/
-├── client/                   # React + Vite frontend
-│   └── src/
-│       ├── pages/            # Login, Register, Home, Results, BusTracker
-│       ├── components/       # TransportCard, SafetyBadge, CrowdLevel, MapView
-│       ├── context/          # AuthContext (JWT state)
-│       ├── data/             # bmtcRoutes.js (real GTFS data)
-│       └── utils/            # axios instance
-└── server/                   # Express backend
-    ├── data/                 # busStops.json, metroStations.json, bmtcRoutes.js
-    ├── routes/               # auth.js, transit.js
-    ├── middleware/           # auth.js (JWT verify)
-    └── utils/                # routeFinder.js (route matching logic)
-```
+MIT

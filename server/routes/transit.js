@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const authMiddleware = require('../middleware/auth');
-const { findRoutes } = require('../utils/routeFinder');
+const { findBusOptions } = require('../utils/routeFinder');
 const metroStations = require('../data/metroStations.json');
 
 const METRO_MAX_WALK_KM = 3.0;
@@ -79,15 +79,15 @@ router.post('/compare', authMiddleware, (req, res) => {
 
   // ── BUS (GTFS direction-aware matching via routeFinder) ──────────────────────
 
-  const { direct, interchange, sourceCovered, destCovered } = findRoutes(fLat, fLng, tLat, tLng, hour);
+  const { direct, interchange, sourceCovered, destCovered } = findBusOptions(fLat, fLng, tLat, tLng, hour);
 
   const busAvailable  = sourceCovered && destCovered;
-  const hasBusRoute   = direct.length > 0 || !!interchange;
+  const hasBusRoute   = direct.length > 0 || interchange.length > 0;
   const noBusRoute    = busAvailable && !hasBusRoute;
 
   let busRouteDist = 0, busTravelTime = 0, busTotalTime = 0, busFare = 0;
   let busDirectRoutes = [], busInterchange = null;
-  let busWalkFrom = 0, busWalkTime = 0, busNextETA = 0, busNightWarning = null;
+  let busWalkFrom = 0, busWalkFrom2 = 0, busWalkTime = 0, busNextETA = 0, busNightWarning = null;
   let boardAt = null, alightAt = null, busFrequency = null;
   let noRouteMessage = null;
 
@@ -97,19 +97,23 @@ router.post('/compare', authMiddleware, (req, res) => {
     if (direct.length > 0) {
       const best       = direct[0];
       busWalkFrom      = best.walkToStopKm;
+      busWalkFrom2     = best.walkFromStopKm;
       busWalkTime      = Math.round((busWalkFrom / walkingSpeed) * 60);
       busRouteDist     = best.distanceKm;
       busTravelTime    = best.timeMin;
       busTotalTime     = busWalkTime + busNextETA + busTravelTime;
       busFare          = best.fare;
-      busDirectRoutes  = [best.routeShortName];
+      busDirectRoutes  = direct.map(d => d.routeShortName);
       boardAt          = best.boardAt;
       alightAt         = best.alightAt;
-      busFrequency     = best.frequencyMin;
       busNightWarning  = getNightWalkWarning(hour, busWalkFrom);
+      // Combined frequency: buses on the same corridor add their frequencies
+      const busesPerHour = direct.reduce((sum, d) => sum + (60 / d.frequencyMin), 0);
+      busFrequency     = Math.max(1, Math.round(60 / busesPerHour));
     } else {
-      const ic         = interchange;
+      const ic         = interchange[0];
       busWalkFrom      = ic.leg1.walkToStopKm;
+      busWalkFrom2     = ic.leg2.walkFromStopKm;
       busWalkTime      = Math.round((busWalkFrom / walkingSpeed) * 60);
       busRouteDist     = ic.totalDistKm;
       busTravelTime    = ic.leg1.timeMin + ic.leg2.timeMin;
@@ -133,10 +137,11 @@ router.post('/compare', authMiddleware, (req, res) => {
         leg1Fare:      ic.leg1.fare,
         leg2Fare:      ic.leg2.fare,
         fareBreakdown: `₹${ic.leg1.fare} + ₹${ic.leg2.fare}`,
+        leg2WalkKm:    ic.leg2.walkFromStopKm,
       };
     }
   } else if (noBusRoute) {
-    noRouteMessage = 'No direct bus found. Consider auto or check BMTC app for latest routes.';
+    noRouteMessage = 'No route connects your stops. Try auto or check BMTC app.';
   }
 
   // ── AUTO ─────────────────────────────────────────────────────────────────────
@@ -176,6 +181,7 @@ router.post('/compare', authMiddleware, (req, res) => {
       boardAt,
       alightAt,
       walkingDistanceKm:  parseFloat(busWalkFrom.toFixed(2)),
+      walkFromStopKm:     parseFloat(busWalkFrom2.toFixed(2)),
       walkingTimeMin:     busWalkTime,
       routeDistanceKm:    parseFloat(busRouteDist.toFixed(2)),
       travelTimeMin:      busTravelTime,

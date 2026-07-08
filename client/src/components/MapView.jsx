@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import 'leaflet/dist/leaflet.css';
 
-const ORS_KEY = import.meta.env.VITE_ORS_API_KEY;
-
 // ── SVG marker helpers ──────────────────────────────────────────────────────
 
 function sourceSVG() {
@@ -47,87 +45,7 @@ function makeIcon(L, html, size, anchor) {
   return L.divIcon({ html, iconSize: size, iconAnchor: anchor, popupAnchor: [0, -size[1]], className: '' });
 }
 
-// ── Route helpers ───────────────────────────────────────────────────────────
-
-function bezierCurve(from, to, numPts = 40) {
-  const midLat = (from.lat + to.lat) / 2;
-  const midLng = (from.lng + to.lng) / 2;
-  const dLat = to.lat - from.lat;
-  const dLng = to.lng - from.lng;
-  const cpLat = midLat - dLng * 0.18;
-  const cpLng = midLng + dLat * 0.18;
-  const pts = [];
-  for (let i = 0; i <= numPts; i++) {
-    const t = i / numPts;
-    pts.push([
-      (1 - t) * (1 - t) * from.lat + 2 * (1 - t) * t * cpLat + t * t * to.lat,
-      (1 - t) * (1 - t) * from.lng + 2 * (1 - t) * t * cpLng + t * t * to.lng
-    ]);
-  }
-  return pts;
-}
-
-/**
- * Calls the ORS Directions API and returns:
- *   { coords: [[lat,lng],...], distanceKm: number, durationMins: number }
- * or null on failure.
- */
-async function fetchORSRoute(from, to) {
-  if (!ORS_KEY || ORS_KEY === 'your_openrouteservice_key_here') return null;
-  try {
-    const url =
-      `https://api.openrouteservice.org/v2/directions/driving-car` +
-      `?api_key=${ORS_KEY}` +
-      `&start=${from.lng},${from.lat}` +
-      `&end=${to.lng},${to.lat}`;
-
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json, application/geo+json' }
-    });
-
-    if (!res.ok) {
-      const text = await res.text().catch(() => res.statusText);
-      console.warn(`ORS API ${res.status}:`, text);
-      return null;
-    }
-
-    const json = await res.json();
-    const feature = json.features?.[0];
-    if (!feature) { console.warn('ORS: no features in response'); return null; }
-
-    const rawCoords = feature.geometry?.coordinates;
-    if (!rawCoords?.length) return null;
-
-    // ORS returns [lng, lat]; Leaflet wants [lat, lng]
-    const coords = rawCoords.map(([lng, lat]) => [lat, lng]);
-
-    // summary.distance is in metres, summary.duration in seconds
-    const summary = feature.properties?.summary;
-    const distanceKm = summary ? parseFloat((summary.distance / 1000).toFixed(2)) : null;
-    const durationMins = summary ? Math.round(summary.duration / 60) : null;
-
-    return { coords, distanceKm, durationMins };
-  } catch (err) {
-    console.warn('ORS fetch error:', err);
-    return null;
-  }
-}
-
-function drawRoute(L, map, coords) {
-  // Wider shadow underneath for depth
-  L.polyline(coords, {
-    color: '#4A90D9', weight: 7, opacity: 0.2,
-    lineCap: 'round', lineJoin: 'round'
-  }).addTo(map);
-
-  // Solid blue route line
-  L.polyline(coords, {
-    color: '#4A90D9', weight: 4, opacity: 0.85,
-    lineCap: 'round', lineJoin: 'round'
-  }).addTo(map);
-}
-
-// ── Haversine fallback for the pill when ORS is unavailable ────────────────
+// ── Haversine fallback for the pill when OSRM is unavailable ────────────────
 
 function haversineKm(from, to) {
   const R = 6371;
@@ -172,11 +90,9 @@ export default function MapView({ from, to, busData, metroData }) {
         .setView([(from.lat + to.lat) / 2, (from.lng + to.lng) / 2], 13);
       mapRef.current = map;
 
-      // Dark tile layer
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-        attribution: '© OpenStreetMap © CARTO',
-        subdomains: 'abcd',
-        maxZoom: 19
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        maxZoom: 18,
       }).addTo(map);
 
       // ── Markers ──────────────────────────────────────────────────────────
@@ -201,24 +117,37 @@ export default function MapView({ from, to, busData, metroData }) {
         }).addTo(map).bindPopup(`<b>Metro Station</b><br/>${metroData.nearestStation}`);
       }
 
-      // ── Route line: ORS road route → Bezier fallback ─────────────────────
-
-      const ors = await fetchORSRoute(from, to);
-      if (!mounted) return; // component unmounted while awaiting
-
-      const routeCoords = ors?.coords ?? bezierCurve(from, to);
-      drawRoute(L, map, routeCoords);
-
-      // Update pill with real road data if ORS succeeded
-      if (ors?.distanceKm != null) {
-        setPill({ distanceKm: ors.distanceKm, durationMins: ors.durationMins, isReal: true });
-      }
-
-      // ── Fit bounds to markers (not the full route so markers stay visible) ─
+      // ── Initial fit bounds on markers while OSRM loads ───────────────────
       const pts = [[from.lat, from.lng], [to.lat, to.lng]];
       if (busData?.available !== false && busData?.nearestStopLat) pts.push([busData.nearestStopLat, busData.nearestStopLng]);
       if (metroData?.available !== false && metroData?.nearestStationLat) pts.push([metroData.nearestStationLat, metroData.nearestStationLng]);
       map.fitBounds(pts, { padding: [52, 52] });
+
+      // ── OSRM road-following route ─────────────────────────────────────────
+      try {
+        const url  = `https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`;
+        const res  = await fetch(url);
+        if (!mounted || !mapRef.current) return;
+        const data = await res.json();
+        const osrmRoute = data.routes?.[0];
+        if (!osrmRoute) return;
+
+        const latLons = osrmRoute.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
+        const line = L.polyline(latLons, {
+          color: '#3B82F6', weight: 5, opacity: 0.85,
+          lineCap: 'round', lineJoin: 'round',
+        }).addTo(map);
+
+        map.fitBounds(line.getBounds(), { padding: [50, 50] });
+
+        setPill({
+          distanceKm:   parseFloat((osrmRoute.distance / 1000).toFixed(1)),
+          durationMins: Math.round(osrmRoute.duration / 60),
+          isReal: true,
+        });
+      } catch {
+        // OSRM unavailable — markers remain visible, no route line drawn
+      }
     });
 
     return () => {
@@ -229,7 +158,7 @@ export default function MapView({ from, to, busData, metroData }) {
 
   return (
     <div className="relative rounded-2xl overflow-hidden border border-slate-700">
-      <div ref={containerRef} style={{ height: '360px', width: '100%', background: '#1e293b' }} />
+      <div ref={containerRef} style={{ height: '360px', width: '100%', background: '#e8e8e8' }} />
 
       {/* Distance + ETA pill — bottom-centre, Swiggy-style */}
       {pill && (
@@ -238,9 +167,6 @@ export default function MapView({ from, to, busData, metroData }) {
             <span className="text-[#22C55E]">{pill.distanceKm} km</span>
             <span className="text-slate-500">·</span>
             <span>~{pill.durationMins} mins</span>
-            {pill.isReal && (
-              <span className="text-[10px] font-normal text-slate-400 bg-slate-800 px-1.5 py-0.5 rounded ml-1">via road</span>
-            )}
           </div>
         </div>
       )}
