@@ -139,12 +139,4 @@ POST `/api/transit/compare` - Request body:
 }
 ```
 
-## Deployment
 
-- Frontend: Deploy `client/` to Vercel - set `VITE_API_URL` env var if the backend URL differs from localhost
-- Backend: Deploy `server/` to Railway or Render - set `PORT`, `JWT_SECRET`, and `ORS_API_KEY` as env vars
-- Update the CORS origin in `server/server.js` to match your frontend URL
-
-## License
-
-MIT
